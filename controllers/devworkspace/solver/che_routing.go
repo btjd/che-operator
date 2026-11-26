@@ -73,6 +73,16 @@ func (c *CheRoutingSolver) cheSpecObjects(cheCtx *chetypes.CheContext, routing *
 		return solvers.RoutingObjects{}, err
 	}
 
+	if c.hasOAuthProxyEndpoint(routing) {
+		if err := c.provisionOAuthProxyPodAdditions(cheCtx, &objs, routing); err != nil {
+			return solvers.RoutingObjects{}, err
+		}
+
+		if err := c.provisionOAuthProxyServiceAccount(cheCtx, &objs, routing); err != nil {
+			return solvers.RoutingObjects{}, err
+		}
+	}
+
 	return objs, nil
 }
 
@@ -466,13 +476,17 @@ func exposeAllEndpoints(cheCluster *chev2.CheCluster, routing *dwo.DevWorkspaceR
 				continue
 			}
 
+			// secure endpoints served by the oauth-proxy sidecar are exposed on the sidecar's
+			// listen port; all the other endpoints on the endpoint targetPort
+			exposedPort := endpointExposedPort(e)
+
 			if e.Attributes.GetString(urlRewriteSupportedEndpointAttributeName, nil) != "true" {
-				if !containPort(commonService, int32(e.TargetPort)) {
+				if !containPort(commonService, exposedPort) {
 					commonService.Spec.Ports = append(commonService.Spec.Ports, corev1.ServicePort{
 						Name:       dwocommon.EndpointName(e.Name),
 						Protocol:   corev1.ProtocolTCP,
-						Port:       int32(e.TargetPort),
-						TargetPort: intstr.FromInt(e.TargetPort),
+						Port:       exposedPort,
+						TargetPort: intstr.FromInt32(exposedPort),
 					})
 				}
 			}
@@ -492,7 +506,7 @@ func exposeAllEndpoints(cheCluster *chev2.CheCluster, routing *dwo.DevWorkspaceR
 					order:         order,
 					componentName: componentName,
 					endpointName:  e.Name,
-					port:          int32(e.TargetPort),
+					port:          exposedPort,
 					scheme:        determineEndpointScheme(e),
 					service:       service,
 					annotations:   e.Annotations,
@@ -726,6 +740,8 @@ func findServiceForPort(port int32, objs *solvers.RoutingObjects) *corev1.Servic
 }
 
 func findIngressForEndpoint(componentName string, endpoint dwo.Endpoint, objs *solvers.RoutingObjects) *networkingv1.Ingress {
+	exposedPort := endpointExposedPort(endpoint)
+
 	for i := range objs.Ingresses {
 		ingress := &objs.Ingresses[i]
 
@@ -738,7 +754,7 @@ func findIngressForEndpoint(componentName string, endpoint dwo.Endpoint, objs *s
 			rule := ingress.Spec.Rules[r]
 			for p := range rule.HTTP.Paths {
 				path := rule.HTTP.Paths[p]
-				if path.Backend.Service.Port.Number == int32(endpoint.TargetPort) {
+				if path.Backend.Service.Port.Number == exposedPort {
 					return ingress
 				}
 			}
@@ -749,7 +765,8 @@ func findIngressForEndpoint(componentName string, endpoint dwo.Endpoint, objs *s
 }
 
 func findRouteForEndpoint(componentName string, endpoint dwo.Endpoint, objs *solvers.RoutingObjects, dwId string) *routeV1.Route {
-	service := findServiceForPort(int32(endpoint.TargetPort), objs)
+	exposedPort := endpointExposedPort(endpoint)
+	service := findServiceForPort(exposedPort, objs)
 	if service == nil {
 		service = getCommonService(objs, dwId)
 	}
@@ -763,7 +780,7 @@ func findRouteForEndpoint(componentName string, endpoint dwo.Endpoint, objs *sol
 			route.Annotations[dwdefaults.ConfigAnnotationEndpointName] == endpoint.Name &&
 			route.Spec.To.Kind == "Service" &&
 			route.Spec.To.Name == service.Name &&
-			route.Spec.Port.TargetPort.IntValue() == endpoint.TargetPort {
+			route.Spec.Port.TargetPort.IntValue() == int(exposedPort) {
 			return route
 		}
 	}

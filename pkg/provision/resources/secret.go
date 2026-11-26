@@ -90,3 +90,10 @@ func (h *secretHandler) List(
 
 	return matched, nil
 }
+
+func (h secretHandler) Create(cheCtx *chetypes.CheContext, secret *corev1.Secret) error {
+	return syncher.Create(
+		cheCtx,
+		secret,
+	)
+}

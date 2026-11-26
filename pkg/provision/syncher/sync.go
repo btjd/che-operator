@@ -108,12 +108,16 @@ func SyncObject(
 //   - selects the client to use: the cached one for objects labeled with
 //     `app.kubernetes.io/part-of: che.eclipse.org`; see `getCacheFunc` in `cmd/main.go`.
 //   - sets the CheCluster as the controller owner if the object lives in the same namespace as the CR.
+//   - drops the resource version so that a blueprint reused across reconciles
+//     is always accepted by the API server.
 func Create(cheCtx *chetypes.CheContext, obj client.Object) error {
 	cw := getClientWrapper(cheCtx, obj)
 
 	if err := setControllerReference(cheCtx, obj); err != nil {
 		return getCreateError(obj, err)
 	}
+
+	obj.SetResourceVersion("")
 
 	if err := cw.Create(cheCtx.Context, obj); err != nil {
 		return getCreateError(obj, err)
@@ -327,6 +331,30 @@ func cmpMetadata(
 	return cmp.FilterPath(isRootMetadata, transform)
 }
 
+func getClientFor(cheCtx *chetypes.CheContext, obj client.Object) clientwrapper.ClientWrapper {
+	if isCheCluster(obj) || obj.GetLabels()[constants.KubernetesPartOfLabelKey] == constants.CheEclipseOrg {
+		return cheCtx.ClusterAPI.ClientWrapper
+	}
+
+	return cheCtx.ClusterAPI.NonCachingClientWrapper
+}
+
+func setOwnerReferenceIfNeeded(cheCtx *chetypes.CheContext, obj client.Object) error {
+	if metav1.GetControllerOf(obj) != nil {
+		return nil
+	}
+
+	if cheCtx.CheCluster == nil || isCheCluster(obj) {
+		return nil
+	}
+
+	if obj.GetNamespace() != cheCtx.CheCluster.Namespace {
+		return nil
+	}
+
+	return controllerutil.SetControllerReference(cheCtx.CheCluster, obj, cheCtx.ClusterAPI.Scheme)
+}
+
 // comparableMetadata is the reduced view of `metav1.ObjectMeta` that `cmpMetadata` compares.
 type comparableMetadata struct {
 	Labels      map[string]string
@@ -373,12 +401,12 @@ func isFieldImmutableError(err error) bool {
 	return apierrors.IsInvalid(err) && strings.Contains(err.Error(), validation.FieldImmutableErrorMsg)
 }
 
-func getSyncError(obj client.Object, cause error) error {
-	return fmt.Errorf("failed to sync %s %s/%s: %w", clientwrapper.GetObjectType(obj), obj.GetNamespace(), obj.GetName(), cause)
-}
-
 func getCreateError(obj client.Object, cause error) error {
 	return fmt.Errorf("failed to create %s %s/%s: %w", clientwrapper.GetObjectType(obj), obj.GetNamespace(), obj.GetName(), cause)
+}
+
+func getSyncError(obj client.Object, cause error) error {
+	return fmt.Errorf("failed to sync %s %s/%s: %w", clientwrapper.GetObjectType(obj), obj.GetNamespace(), obj.GetName(), cause)
 }
 
 func isCheCluster(obj client.Object) bool {
